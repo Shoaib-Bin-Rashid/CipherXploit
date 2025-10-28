@@ -21,32 +21,83 @@ import zlib
 from dataclasses import dataclass
 from itertools import permutations
 from typing import Callable, List, Optional, Sequence, Tuple, Dict
+import unicodedata as _ud
+
 
 # ---------- Colors ----------
 try:
     from colorama import init as _init_colorama, Fore, Style
     _init_colorama(autoreset=True)
-    BOLD = Style.BRIGHT; RESET = Style.RESET_ALL
-    CYAN, GREEN, YELLOW, BLUE = Fore.CYAN, Fore.GREEN, Fore.YELLOW, Fore.BLUE
+    BOLD = Style.BRIGHT
+    RESET = Style.RESET_ALL
+    CYAN, GREEN, YELLOW, BLUE, MAGENTA, WHITE, RED = (
+        Fore.CYAN, Fore.GREEN, Fore.YELLOW, Fore.BLUE, Fore.MAGENTA, Fore.WHITE, Fore.RED
+    )
 except Exception:
-    BOLD = "\033[1m"; RESET = "\033[0m"
-    CYAN = "\033[36m"; GREEN = "\033[32m"; YELLOW = "\033[33m"; BLUE = "\033[34m"
+    BOLD = "\033[1m"
+    RESET = "\033[0m"
+    CYAN = "\033[36m"; GREEN = "\033[32m"; YELLOW = "\033[33m"
+    BLUE = "\033[34m"; MAGENTA = "\033[35m"; WHITE = "\033[37m"; RED = "\033[31m"
 
-def cCYN(s): return f"{BOLD}{CYAN}{s}{RESET}"
-def cGRN(s): return f"{BOLD}{GREEN}{s}{RESET}"
-def cYEL(s): return f"{BOLD}{YELLOW}{s}{RESET}"
-def cBLU(s): return f"{BLUE}{s}{RESET}"
+def _wrap(col: str, s: str, bold: bool = True) -> str:
+    if bold:
+        return f"{BOLD}{col}{s}{RESET}"
+    else:
+        return f"{col}{s}{RESET}"
+
+def cCYN(s): return _wrap(CYAN, s)
+def cGRN(s): return _wrap(GREEN, s)
+def cYEL(s): return _wrap(YELLOW, s)
+def cBLU(s): return _wrap(BLUE, s, bold=False)
+def cMAG(s): return _wrap(MAGENTA, s)
+def cWHT(s): return _wrap(WHITE, s, bold=False)
+def cRED(s): return _wrap(RED, s)
+def cORNG(s):
+    # Use an ANSI orange-like color where available (some terminals)
+    ORANGE = "\033[38;5;208m"  # xterm 256-orange; safe fallback to YELLOW if not supported
+    return f"{BOLD}{ORANGE}{s}{RESET}"
+
+
+# ---------- ANSI utilities (for correct padding with color) ----------
+_ansi_re = re.compile(r'\x1b\[[0-9;]*m')  # matches typical ANSI sequences
+
+def strip_ansi(s: str) -> str:
+    return _ansi_re.sub('', s)
+
+def pad_color(s: str, width: int, align: str = 'left') -> str:
+    """Pad a colored string to width (accounts for ANSI codes)."""
+    raw = strip_ansi(s)
+    if len(raw) >= width:
+        return s + " " * max(0, width - len(raw))
+    pad = width - len(raw)
+    if align == 'left':
+        return s + " " * pad
+    elif align == 'right':
+        return " " * pad + s
+    elif align == 'center':
+        left = pad // 2
+        right = pad - left
+        return " " * left + s + " " * right
+    else:
+        return s + " " * pad
+
 
 def eprint(*a, **k): print(*a, file=sys.stderr, **k)
 
 # ---------- Report (CLEAN FILTERED VERSION) ----------
 REPORT_PATH = "full_report.txt"
 LAYER1_REPORT_PATH = "layer1_report.txt"
-_report_all: List[Tuple[str, str]] = []
-_report_might: List[Tuple[str, str, str]] = []  # (operation, text, matched_word)
-_layer1_all: List[Tuple[str, str]] = []  # Phase 1 operations for layer1 report
-_layer1_might: List[Tuple[str, str, str]] = []  # Phase 1 meaningful results for layer1 report
+
+# Now store *all* matched tokens (list), not a single word
+_report_all: List[Tuple[str, str]] = []  # (operation, text)
+_report_might: List[Tuple[str, str, List[str]]] = []  # (operation, text, matched_words)
+
+_layer1_all: List[Tuple[str, str]] = []  # Phase 1 (operation, text)
+_layer1_might: List[Tuple[str, str, List[str]]] = []  # Phase 1 (operation, text, matched_words)
+
 _in_phase1: bool = True  # Track whether we're in Phase 1
+
+
 
 COMMON_WORDS = {
     "flag","ctf","capture","challenge","exploit","crypto","cipher","decode","decrypt","encode",
@@ -56,7 +107,10 @@ COMMON_WORDS = {
     "admin","shell","proof","token","hint","win","unlock","vigenere","beaufort","rail","porta",
     "gronsfeld","solve","keygen","text","true","good","here","rcsc","flagged", "not","cocomelon",
     "easy","hard","medium","simple","complex","fun","funny","nice","great","well","done", "work",
-    "box" , "like" ,"chinese" ,"have", "second","first", "third", "fourth", "fifth", "sixth","base"
+    "box" , "like" ,"chinese" ,"have", "second","first", "third", "fourth", "fifth", "sixth","base",
+    "drive","http" , "https" , "www." , ".com" , ".org" , ".net", ".gov" , ".edu" , ".mil","cyber","security",
+    "information","tech","technology","computer","network","admin","administrator","superuser",
+    "pastebin","github","gitlab","bitbucket","sourceforge","codeberg","file","document","report",
 }
 
 _LEET_TABLE = str.maketrans({
@@ -81,54 +135,73 @@ def _should_save_to_report(data: bytes, threshold: float = 0.4) -> bool:
     printable = sum(1 for c in data if 32 <= c < 127) / max(1, len(data))
     return printable >= threshold
 
-def _find_match_word(oneline: str) -> Optional[str]:
+def _collect_hint_matches(oneline: str) -> List[str]:
     """
-    Find a meaningful English/CTF keyword (leet-aware) or flag pattern.
+    Return a list of matched tokens for reporting:
+      - All COMMON_WORDS found (leet-aware, case-insensitive)
+      - 'flag-pattern' only if it matches a single brace pair TOKEN{...} with no nested braces
     """
+    matches: List[str] = []
+
+    # 1) keyword matches (leet-aware)
     norm = leet_normalize(oneline)
-    for word in COMMON_WORDS:
-        if word in norm:
-            return word
-    # Detect flag-like patterns
-    if re.search(r"[A-Z0-9_]+{.*?}", oneline):
-        return "flag-pattern"
-    return None
+    kw = sorted({w for w in COMMON_WORDS if w in norm})
+    matches.extend(kw)
+
+    # 2) flag-pattern: exactly one well-formed single brace pair TOKEN{...}
+    flag_matches = re.findall(r"\b[A-Za-z0-9_]+{[^{}]+}", oneline)
+    if len(flag_matches) == 1:
+        token = flag_matches[0]
+        # Ensure there’s only one "{" and one "}" total in the whole string
+        if oneline.count("{") == 1 and oneline.count("}") == 1:
+            # Ensure order: "{" occurs before "}"
+            if oneline.index("{") < oneline.index("}"):
+                matches.append("flag-pattern")
+
+
+    return matches
+
 
 def save_report_entry(operation: str, data: bytes):
-    """Save printable results and mark meaningful ones."""
+    """Save printable results and mark meaningful ones with *all* matches collected."""
     if not data or not _should_save_to_report(data):
         return
     try:
         text = data.decode("utf-8", errors="ignore")
     except Exception:
         text = data.decode("latin1", errors="ignore")
+
     printable = printable_only(text)
     if not printable:
         return
+
     _report_all.append((operation, printable))
-    # Add to layer1 report only if in Phase 1
     if _in_phase1:
         _layer1_all.append((operation, printable))
-    
-    match = _find_match_word(printable)
-    if match:
-        _report_might.append((operation, printable, match))
-        # Add to layer1 meaningful results only if in Phase 1
+
+    # collect *all* hint matches (keywords + single-pair flag-pattern)
+    matches = _collect_hint_matches(printable)
+    if matches:
+        _report_might.append((operation, printable, matches))
         if _in_phase1:
-            _layer1_might.append((operation, printable, match))
+            _layer1_might.append((operation, printable, matches))
+
+
 
 def write_report_file(path: str = REPORT_PATH):
-    """Write clean report with 'Might make sense' at the top."""
+    """Write clean report with 'Might make sense' first, sorted by number of matches (desc)."""
     try:
         with open(path, "w", encoding="utf-8") as f:
-            # 🔹 First section: meaningful results
+            # 🔹 Section 1: meaningful results, sorted by #matches desc
             f.write("============================================\n")
             f.write("               Might make sense\n")
             f.write("============================================\n\n\n")
-            for op, txt, match in _report_might:
-                f.write(f"[{op}] {txt} -- [{match}]\n")
+            # sort by number of matches (desc), tie-break by operation
+            for op, txt, matches in sorted(_report_might, key=lambda t: (len(t[2]), t[0]), reverse=True):
+                match_str = ", ".join(matches)
+                f.write(f"[{op}] {txt} -- [{match_str}] (matches={len(matches)})\n")
 
-            # 🔹 Second section: all printable outputs
+            # 🔹 Section 2: all printable outputs (unsorted, as-is)
             f.write("\n\n\n============================================\n")
             f.write("          All printable outputs\n")
             f.write("============================================\n\n\n")
@@ -137,18 +210,20 @@ def write_report_file(path: str = REPORT_PATH):
     except Exception as e:
         print("Failed to write report:", e, file=sys.stderr)
 
+
 def write_layer1_report_file(path: str = LAYER1_REPORT_PATH):
-    """Write Phase 1 operations report with 'Might make sense' and 'All operations' sections."""
+    """Write Phase 1 operations summary, sorted by #matches for the meaningful section."""
     try:
         with open(path, "w", encoding="utf-8") as f:
-            # First section: meaningful Phase 1 results
+            # First section: meaningful Phase 1 results (sorted by #matches desc)
             f.write("============================================\n")
             f.write("               Might make sense\n")
             f.write("============================================\n\n\n")
-            for op, txt, match in _layer1_might:
-                f.write(f"[{op}] {txt} -- [{match}]\n")
+            for op, txt, matches in sorted(_layer1_might, key=lambda t: (len(t[2]), t[0]), reverse=True):
+                match_str = ", ".join(matches)
+                f.write(f"[{op}] {txt} -- [{match_str}] (matches={len(matches)})\n")
 
-            # Second section: all Phase 1 operations
+            # Second section: all Phase 1 operations (unsorted)
             f.write("\n\n\n============================================\n")
             f.write("            All operations\n")
             f.write("============================================\n\n\n")
@@ -157,40 +232,38 @@ def write_layer1_report_file(path: str = LAYER1_REPORT_PATH):
     except Exception as e:
         print("Failed to write layer1 report:", e, file=sys.stderr)
 
+
 def write_all_reports():
     """Write both the full report and layer1 operations summary."""
     write_report_file()
     write_layer1_report_file()
 
+
+
+
+# near top of file, with other globals
+CURRENT_FLAG_TOKEN: Optional[str] = None
+_seen_partials: set = set()
+
+
+    
+
 # ---------- Auto-Detection Engine ----------
 def detect_base64_pattern(data: bytes) -> float:
-    """Detect Base64 encoding patterns. Returns confidence 0.0-1.0"""
-    try:
-        s = data.decode('utf-8', errors='ignore').strip()
-    except Exception:
-        return 0.0
-    
-    if not s:
-        return 0.0
-    
-    # Base64 alphabet check
-    base64_chars = set('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=')
-    if not all(c in base64_chars for c in s):
-        return 0.0
-    
-    # Length should be multiple of 4 (with padding)
+    s = data.decode('utf-8', 'ignore').strip()
+    if not s: return 0.0
+    b64_chars = set('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=')
+    if not all(c in b64_chars for c in s): return 0.0
+    # Penalize hex-like streams (no +/=/uppercase mix)
+    hexish = all(c in '0123456789abcdefABCDEF' for c in s)
     length_score = 0.8 if len(s) % 4 == 0 else 0.3
-    
-    # Padding check (0-2 '=' at end)
-    padding_count = s.count('=')
-    if padding_count > 2 or (padding_count > 0 and not s.endswith('=' * padding_count)):
-        return 0.0
-    
-    # Character distribution (Base64 should have varied chars)
-    unique_chars = len(set(s.replace('=', '')))
-    diversity_score = min(unique_chars / 10.0, 1.0)
-    
-    return (length_score + diversity_score) / 2.0
+    diversity = len(set(s.replace('=', '')))
+    diversity_score = min(diversity / 10.0, 1.0)
+    score = (length_score + diversity_score) / 2.0
+    if hexish and '+' not in s and '/' not in s and '=' not in s:
+        score *= 0.4
+    return score
+
 
 def detect_hex_pattern(data: bytes) -> float:
     """Detect hexadecimal encoding. Returns confidence 0.0-1.0"""
@@ -221,26 +294,12 @@ def detect_hex_pattern(data: bytes) -> float:
     return confidence
 
 def detect_binary_pattern(data: bytes) -> float:
-    """Detect binary encoding. Returns confidence 0.0-1.0"""
-    try:
-        s = data.decode('utf-8', errors='ignore').strip()
-    except Exception:
-        return 0.0
-    
-    if len(s) < 8:
-        return 0.0
-    
-    # Check if only 0s and 1s (allowing spaces)
-    binary_chars = set('01 \t\n')
-    if not all(c in binary_chars for c in s):
-        return 0.0
-    
-    # Remove whitespace and check length
-    clean_binary = ''.join(c for c in s if c in '01')
-    if len(clean_binary) % 8 != 0:
-        return 0.5  # Partial confidence
-    
-    return 0.8
+    s = data.decode('utf-8', 'ignore').strip()
+    if not s: return 0.0
+    if not set(s) <= set('01 \t\n'): return 0.0
+    bits = ''.join(c for c in s if c in '01')
+    return 0.8 if len(bits) >= 8 and len(bits) % 8 == 0 else 0.2
+
 
 def detect_caesar_pattern(data: bytes) -> float:
     """Detect potential Caesar cipher text. Returns confidence 0.0-1.0"""
@@ -312,6 +371,27 @@ def detect_morse_pattern(data: bytes) -> float:
     
     return 0.0
 
+
+def detect_rot8000_pattern(data: bytes) -> float:
+    """
+    Detects if the text might be ROT8000-encoded Unicode.
+    Returns confidence between 0 and 1.
+    """
+    try:
+        s = data.decode('utf-8', errors='ignore')
+    except Exception:
+        return 0.0
+
+    weird_chars = sum(1 for c in s if ord(c) > 0x8000)
+    if not s:
+        return 0.0
+    ratio = weird_chars / len(s)
+    # If 60–90% of chars are in high Unicode range, it's likely ROT8000
+    if 0.6 < ratio < 0.9:
+        return 0.85
+    return 0.0
+
+
 def analyze_and_prioritize(data: bytes) -> List[Tuple[str, float]]:
     """Analyze data and return prioritized list of likely methods."""
     detections = []
@@ -340,6 +420,10 @@ def analyze_and_prioritize(data: bytes) -> List[Tuple[str, float]]:
     morse_conf = detect_morse_pattern(data)
     if morse_conf > 0.3:
         detections.append(("morse", morse_conf))
+
+    rot8000_conf = detect_rot8000_pattern(data)
+    if rot8000_conf > 0.3:
+        detections.append(("rot8000", rot8000_conf))
     
     # Sort by confidence (highest first)
     return sorted(detections, key=lambda x: x[1], reverse=True)
@@ -494,98 +578,249 @@ def compile_extra_regex(rx: Optional[str]) -> Optional[re.Pattern]:
     except re.error: return None
 
 def find_flags(blob: bytes, main_re: re.Pattern, extra_re: Optional[re.Pattern], flag_format: str) -> List[Hit]:
+    """
+    Flag detector for terminal output.
+
+    ✅ Exact matches: full TOKEN{...}
+    ✅ Partial matches: any leet-normalized substring that includes the base flag token (like "pico")
+    ✅ URL matches
+    ❌ No keyword/COMMON_WORDS matching (report handles that separately)
+    """
     hits: List[Hit] = []
     txt = blob.decode('utf-8', errors='ignore')
-    # 1) exact (UNCHANGED: no leet/case normalization here)
+
+    # 1️⃣ — Exact flag match, e.g., picoctf{something}
     for m in main_re.finditer(txt):
         hits.append(Hit(m.group(), (m.start(), m.end()), "exact"))
     if hits:
         return hits
-    # 2) case-insensitive full token (UNCHANGED)
-    try:
-        mci = re.compile(main_re.pattern, re.IGNORECASE)
-        for m in mci.finditer(txt):
-            hits.append(Hit(m.group(), (m.start(), m.end()), "partial"))
-        if hits:
-            return hits
-    except re.error:
-        pass
 
-    # 3a) Leet- and case-aware PARTIAL match anywhere (new, partial-only)
-    raw_flag = (flag_format or "").strip()
-    if raw_flag:
-        norm_flag = _norm_partial(raw_flag)
-        norm_txt = _norm_partial(txt)
-        idx = norm_txt.find(norm_flag)
-        if idx != -1:
-            start = idx
-            end = min(idx + len(raw_flag), len(txt))
-            snippet = txt[start:end]
-            hits.append(Hit(snippet, (start, end), "partial"))
-            return hits
+    # 2️⃣ — FULL flag format match (not substring) with leet/case-insensitive
+    # Normalize the FULL flag format (e.g., "shoai" not just "sho")
+    flag_norm = _norm_partial(flag_format)
+    norm_txt = _norm_partial(txt)
+    
+    # Find all occurrences of the FULL normalized flag format
+    found_indices = []
+    start = 0
+    while True:
+        idx = norm_txt.find(flag_norm, start)
+        if idx == -1:
+            break
+        found_indices.append(idx)
+        start = idx + 1
 
-    # 3b) Existing loose case-insensitive search (kept for backward compatibility)
-    loose = re.compile(re.escape(flag_format), re.IGNORECASE)
-    m = loose.search(txt)
-    if m:
-        start_search = max(0, m.start()-32)
-        end_search = min(len(txt), m.end()+256)
-        window = txt[start_search:end_search]
-        tok_match = re.search(r"[A-Za-z0-9_]+\{.*?\}", window)
-        if tok_match:
-            full = tok_match.group()
-            abs_start = start_search + tok_match.start()
-            abs_end = start_search + tok_match.end()
-            hits.append(Hit(full, (abs_start, abs_end), "partial"))
-        else:
-            # Enhanced flag reconstruction for cipher outputs
-            # Look for pattern: flag_format + content (possibly with padding)
-            # Use leet-aware matching for partial matches
-            if raw_flag:  # reuse the normalized flag from above
-                norm_txt_prefix = _norm_partial(txt[:len(raw_flag)] if len(txt) >= len(raw_flag) else txt)
-                if norm_txt_prefix == norm_flag:
-                    remaining = txt[len(flag_format):]
-                    # Remove common cipher padding (X, Z, etc.) from end
-                    content = remaining.rstrip('XZ')
-                    if content:
-                        # Reconstruct flag with braces
-                        reconstructed = f"{flag_format.lower()}{{{content.lower()}}}"
-                        hits.append(Hit(reconstructed, (0, len(txt)), "partial"))
-                        return hits
-            hits.append(Hit(m.group(), (m.start(), m.end()), "partial"))
-        return hits
+    for idx in found_indices:
+        # Store the actual match position
+        match_start = idx
+        match_end = idx + len(flag_norm)
+        # Extract the original text (preserving case and leet)
+        snippet = txt[match_start:match_end]
+        hits.append(Hit(snippet, (match_start, match_end), "partial"))
 
-    # 4) extra regex (UNCHANGED)
+    # 4️⃣ — URLs (blue-highlighted)
+    url_pattern = re.compile(r'(?i)\b(?:https?://|www\.)\S+')
+    for m in url_pattern.finditer(txt):
+        hits.append(Hit(m.group(), (m.start(), m.end()), "partial"))
+
+    # 5️⃣ — Extra regex (if user provided)
     if extra_re:
         for m in extra_re.finditer(txt):
             hits.append(Hit(m.group(), (m.start(), m.end()), "extra"))
+
     return hits
 
+# ---------- Partial Match Detector ----------
+def find_partial_matches(
+    chain: Sequence[str],
+    blob: Optional[bytes],
+    main_re: re.Pattern,
+    extra_re: Optional[re.Pattern],
+    flag_format: str
+) -> List[Tuple[Sequence[str], 'Hit', Optional[bytes]]]:
+    """
+    Detects partial matches based on flag format only (for terminal printing)
+    and stores keyword-based matches silently for reports.
+    """
+    out = []
+    if not blob:
+        return out
+
+    txt = blob.decode('utf-8', errors='ignore')
+
+    # --- 1️⃣ Terminal-worthy matches: flag format like picoctf{...} ---
+    flag_hits = []
+    flag_pattern = re.compile(rf"\b{re.escape(flag_format)}\{{[^{{}}]*\}}", re.IGNORECASE)
+    for m in flag_pattern.finditer(txt):
+        flag_hits.append(Hit(m.group(), (m.start(), m.end()), "partial"))
+
+    # --- 2️⃣ Report-only keyword matches (not printed) ---
+    keyword_hits = []
+    if not flag_hits:  # only if no flag-like found
+        for w in COMMON_WORDS:
+            if w.lower() in txt.lower():
+                idx = txt.lower().find(w.lower())
+                keyword_hits.append(Hit(w, (idx, idx + len(w)), "report"))
+
+    # --- 3️⃣ Process flag-format partials for terminal printing ---
+    for hit in flag_hits:
+        start, end = hit.span
+        context = ""
+        if blob:
+            start_line = txt.rfind("\n", 0, start)
+            end_line = txt.find("\n", end)
+            if start_line == -1:
+                start_line = 0
+            else:
+                start_line += 1
+            if end_line == -1:
+                end_line = len(txt)
+            context = txt[start_line:end_line].strip()
+        op_display = " -> ".join(chain) if isinstance(chain, (list, tuple)) else str(chain)
+        if '_report_might' in globals():
+            _report_might.append((op_display, context or hit.match, [flag_format, "flag-pattern"]))
+        out.append((chain, hit, blob))
+
+    # --- 4️⃣ Report-only matches (no terminal print) ---
+    for hit in keyword_hits:
+        op_display = " -> ".join(chain) if isinstance(chain, (list, tuple)) else str(chain)
+        if '_report_might' in globals():
+            _report_might.append((op_display, hit.match, [hit.match]))
+
+    return out
+
+
+
+_seen_partials = set()  # global memory for deduplication across layers
+
 def print_partial(chain: Sequence[str], hit: Hit, blob: Optional[bytes] = None):
-    line = ""
+    """
+    Print the entire decoded output and highlight ONLY the substring that matched
+    the provided flag token (leet-aware). Deduplicate identical full outputs.
+    Example output:
+    -----------------------------------------------
+    Partial Match : kirespicoctfsh0a1b{...} --> matched [sh0a]
+    Operation : [hex -> base64]
+    -----------------------------------------------
+    """
+    global _seen_partials, CURRENT_FLAG_TOKEN
+
+    # 1) decode blob to full_text
+    full_text = ""
     if blob:
-        txt = blob.decode('utf-8', errors='ignore')
-        start = txt.rfind("\n", 0, hit.span[0])
-        end = txt.find("\n", hit.span[1])
-        if start == -1: start = 0
-        else: start += 1
-        if end == -1: end = len(txt)
-        line = txt[start:end].strip()
-        if not line:
-            ws = max(0, hit.span[0]-80)
-            we = min(len(txt), hit.span[1]+80)
-            line = txt[ws:we].strip()
-    print("---------------------------------------------")
-    print(f"Partial match :  [{ ' -> '.join(chain) }]  {cYEL(hit.match)}")
-    if line:
-        print(cBLU(line))
-    print("---------------------------------------------")
+        try:
+            full_text = blob.decode("utf-8", errors="ignore")
+        except Exception:
+            try:
+                full_text = blob.decode("latin1", errors="ignore")
+            except Exception:
+                full_text = str(blob)
+    if not full_text:
+        full_text = getattr(hit, "match", "") or str(hit)
+
+    # 2) dedupe (skip if we've already printed this exact full_text)
+    dedupe_key = re.sub(r"\s+", "", strip_ansi(full_text)).lower()
+    if dedupe_key in _seen_partials:
+        return
+    _seen_partials.add(dedupe_key)
+
+    # 3) prepare normalized flag token
+    norm_flag = None
+    if CURRENT_FLAG_TOKEN:
+        try:
+            norm_flag = _norm_partial(CURRENT_FLAG_TOKEN)
+            if not norm_flag:
+                norm_flag = None
+        except Exception:
+            norm_flag = None
+
+    # 4) Find the match and highlight it
+    matched_part = None
+    orig_start = orig_end = None
+    try:
+        if norm_flag:
+            # Build a regex that can find the leet-speak version of the flag token
+            rev_leet = {}
+            for k, v in _LEET_TABLE.items():
+                if v not in rev_leet:
+                    rev_leet[v] = [v]
+                rev_leet[v].append(k)
+
+            # Build a pattern for the flag token
+            token_pattern = ''
+            for char in norm_flag.lower():
+                if char in rev_leet:
+                    opts = [re.escape(c) for c in rev_leet[char]]
+                    token_pattern += f"[{''.join(opts)}]"
+                else:
+                    token_pattern += re.escape(char)
+            
+            # Search for the token pattern anywhere in text
+            # Capture ONLY the matched token (not surrounding text)
+            match = re.search(f'({token_pattern})', full_text, re.IGNORECASE)
+            if match:
+                # Extract only the matched token part (group 1)
+                matched_part = match.group(1)
+                orig_start, orig_end = match.span(1)
+    except Exception as e:
+        # Debug: print error if pattern matching fails
+        # eprint(f"DEBUG: pattern match failed: {e}")
+        matched_part = None
+        orig_start = orig_end = None
+
+    # 5) fallback: if we didn't find matched_part via normalized mapping, try hit.span
+    if not matched_part:
+        try:
+            if hasattr(hit, "span"):
+                s, e = hit.span
+                if 0 <= s < e <= len(full_text):
+                    orig_start, orig_end = s, e
+                    matched_part = full_text[orig_start:orig_end]
+        except Exception:
+            matched_part = None
+
+    # Another fallback: if hit.match substring exists somewhere in full_text, use that
+    if not matched_part and getattr(hit, "match", None):
+        mm = str(hit.match)
+        pos = full_text.find(mm)
+        if pos != -1:
+            orig_start, orig_end = pos, pos + len(mm)
+            matched_part = full_text[orig_start:orig_end]
+
+    # 6) prepare highlighted display: highlight only matched_part in green inside full_text
+    display_text = full_text
+    if matched_part and orig_start is not None and orig_end is not None and 0 <= orig_start < orig_end <= len(full_text):
+        # build highlighted string
+        pre = full_text[:orig_start]
+        mid = full_text[orig_start:orig_end]
+        post = full_text[orig_end:]
+        display_text = f"{cYEL(pre)}{cGRN(mid)}{cYEL(post)}"
+    else:
+        # no matched part found; no highlighting
+        display_text = full_text
+
+    # 7) print the block
+    print(cWHT("------------------------------------------------------------------------------"))
+    # Full output label + highlighted full text
+    print(f"{cORNG('Partial Match : ')}{cYEL(display_text)}", end=cYEL(""))
+    # matched part marker
+    if matched_part:
+        # Display only the actual matched portion
+        token_to_display = strip_ansi(matched_part)
+        print(f" {cMAG('--> matched [')}{cORNG(token_to_display)}{cMAG(']')}")
+    else:
+        print("")  # newline if no matched-part info
+    print((f"Operation : [{' -> '.join(chain)}]"))
+    print(cWHT("------------------------------------------------------------------------------"))
+
+
+
 
 def print_flag(chain: Sequence[str], hit: Hit):
-    print("\n==============")
+    print("\n============================================")
     print(f"Flag Found : {cGRN(hit.match)}")
     print(f"Operation :  [{ ' -> '.join(chain) }]")
-    print("==============\n")
+    print("==============================================\n")
 
 
 
@@ -1025,7 +1260,7 @@ def caesar_shift(b: bytes, k:int)->bytes:
         else: out.append(ch)
     return bytes(out)
 
-def caesar_bruteforce(b: bytes, topn:int=6)->List[Result]:
+def caesar_bruteforce(b: bytes, topn:int=26)->List[Result]:
     c=[]
     for k in range(26):
         pt=caesar_shift(b,k)
@@ -1109,11 +1344,54 @@ def xor_single_byte_bruteforce(b: bytes, key_hint: Optional[bytes]=None, topn:in
     return outs[:topn]
 
 def xor_with_user_key(b: bytes, key: bytes) -> List[Result]:
-    if not key or len(key) <= 1:
+    """
+    XOR using a user-supplied key.
+    - single-byte key: delegate to xor_single_byte_bruteforce(..., key_hint=key)
+    - multi-byte key: do repeating-key XOR and return one Result
+    - if key looks like hex ascii, try hex-decoded variant too
+    """
+    if not key:
         return []
-    pt = xor_bytes(b, key)
-    label = f"xor-repeat(key={key.hex()[:16]}{'...' if len(key.hex())>16 else ''})"
-    return [Result(pt, label, english_score(pt))]
+
+    alt_results: List[Result] = []
+
+    # try: if key looks like ascii hex (e.g., '0x4142' or '4142'), try hex decode variant
+    try:
+        key_text = None
+        try:
+            key_text = key.decode('utf-8', errors='ignore').strip()
+        except Exception:
+            key_text = None
+
+        if key_text:
+            hex_candidate = key_text[2:] if key_text.lower().startswith("0x") else key_text
+            if re.fullmatch(r'[0-9a-fA-F]+', hex_candidate) and len(hex_candidate) % 2 == 0:
+                try:
+                    hex_key = bytes.fromhex(hex_candidate)
+                    if len(hex_key) == 1:
+                        alt_results.extend(xor_single_byte_bruteforce(b, key_hint=hex_key, topn=6))
+                    else:
+                        pt = xor_bytes(b, hex_key)
+                        alt_results.append(Result(pt, f"xor-repeat(hex_key={hex_candidate[:16]}{'...' if len(hex_candidate)>16 else ''})", english_score(pt)))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # single-byte: use single-byte bruteforce function with hint (preserves scoring & variants)
+    if len(key) == 1:
+        return xor_single_byte_bruteforce(b, key_hint=key, topn=6)
+
+    # multi-byte: repeating XOR
+    try:
+        pt = xor_bytes(b, key)
+        label = f"xor-repeat(key={key.hex()[:32]}{'...' if len(key.hex())>32 else ''})"
+        res = Result(pt, label, english_score(pt))
+        # prefer the direct-key result, but include hex-variant alternatives if any
+        return [res] + alt_results
+    except Exception:
+        return alt_results
+
 
 def xor_repeating_key_guess(b: bytes, max_len:int=6, topn:int=4)->List[Result]:
     outs=[]
@@ -2172,6 +2450,49 @@ def dec_twinhex(b: bytes) -> List[Result]:
         return []
 
 
+# ---------- ROT8000 (dcode.fr variant) ----------
+def rot8000(text: str) -> str:
+    """
+    Encrypts or decrypts a string using the ROT8000 cipher (dcode.fr variant).
+    This version uses a pre-computed character map.
+    """
+    import json
+    valid_code_points_str = '{\"33\":true,\"127\":false,\"161\":true,\"5760\":false,\"5761\":true,\"8192\":false,\"8203\":true,\"8232\":false,\"8234\":true,\"8239\":false,\"8240\":true,\"8287\":false,\"8288\":true,\"12288\":false,\"12289\":true,\"55296\":false,\"57344\":true}'
+    valid_code_points = {int(k): v for k, v in json.loads(valid_code_points_str).items()}
+
+    BMP_SIZE = 0x10000
+    validintlist = []
+    currvalid = False
+
+    for i in range(BMP_SIZE):
+        if i in valid_code_points:
+            currvalid = valid_code_points[i]
+        if currvalid:
+            validintlist.append(i)
+    
+    rotatenum = len(validintlist) // 2
+
+    rotlist = {}
+    for i in range(len(validintlist)):
+        rotlist[chr(validintlist[i])] = chr(validintlist[(i + rotatenum) % (rotatenum * 2)])
+
+    outstring = ""
+    for char in text:
+        if char not in rotlist:
+            outstring += char
+            continue
+        outstring += rotlist[char]
+    
+    return outstring
+
+def rot8000_bytes(data: bytes) -> bytes:
+    """Wrapper: decode -> rot8000 -> encode (utf-8)."""
+    s = data.decode("utf-8", errors="ignore")
+    return rot8000(s).encode("utf-8", errors="ignore")
+
+
+
+
 
 
 
@@ -2217,14 +2538,204 @@ PHASE1_DECODERS: List[Callable[[bytes], List[Result]]] = [
     rot5_numbers,
     do_reverse,
     dec_twinhex,
+    lambda b: [Result(rot8000_bytes(b), "rot8000")]
 ]
 
-BASE_NAMES = {"base64","base32","base36","base62","base58","base85","ascii85","base45","base91","base92","hex","binary","url","html","zlib","gzip","bz2","lzma","atbash","rot47","rot5","reverse","ascii(dec)","ascii(oct)","ascii_shift","ecv","twinhex"}
+BASE_NAMES = {"base64","base32","base36","base62","base58","base85","ascii85","base45","base91","base92","hex","binary","url","html","zlib","gzip","bz2","lzma","atbash","rot47","rot5","reverse","ascii(dec)","ascii(oct)","ascii_shift","ecv","twinhex","caesar","rot13",'rot8000'}
+
+hardcoded_combos = [
+    # HIGH priority / very common (3-4 layers)
+    ['base64','hex','rot13'],
+    ['base64','hex','base32'],
+    ['base32','hex','base64'],
+    ['base64','xor','rot13'],
+    ['base64','base32','xor'],
+    ['hex','base64','xor'],
+    ['binary','base64','gzip'],
+    ['url','base64','hex'],
+    ['base64','gzip','hex'],
+    ['base64','base85','hex'],
+    ['hex','base64','base32'],
+    ['base64','hex','base32'],
+    ['base64','rot13','base64'],
+    ['hex','xor','rot13'],
+    ['morse','binary','base64'],
+    ['binary','hex','base64'],
+    ['base64','xor','base32'],
+    ['base32','base64','rot13'],
+    ['base64','base32','base85'],
+    ['base64','base92','hex'],
+    ['base92','base64','rot13'],
+    ['base64','base91','xor'],
+    ['base58','base64','hex'],
+    ['base64','base58','hex'],
+    ['hex','vigenere','base64'],
+    ['base36','base64','rot13'],
+    ['rot8000','base64','hex'],
+    ['rot8000','base58','hex'],
+    ['rot8000', 'base64', 'hex'],
+    ['hex','base64','rot8000'],
+
+    # common mixes 4 layers
+    ['base64','hex','xor','rot13'],
+    ['binary','base64','gzip','hex'],
+    ['url','base64','hex','rot13'],
+    ['base85','base64','xor','rot13'],
+    ['hex','gzip','base64','rot13'],
+    ['base64','gzip','bz2','hex'],
+    ['base64','hex','base85','rot13'],
+    ['base64','base92','base32','xor'],
+    ['base64','xor','hex','rot13'],
+    ['base91','base64','gzip','hex'],
+    ['base58','base64','gzip','hex'],
+    ['base64','rot13','xor','base32'],
+    ['binary','base64','base32','rot13'],
+    ['morse','binary','hex','base64'],
+    ['hex','base32','base64','gzip'],
+    ['base36','base64','xor','rot13'],
+    ['base64','hex','base32','rot13',],
+    ['vigenere','base32','hex','base64'],
+    ['rot8000', 'base64', 'gzip', 'hex'],
+    ['rot8000','base64','gzip','hex'],
+    ['rot8000','base85','base64','hex'],
+    ['rot8000','base64','caesar','hex'],
+    ['rot8000','base58','caesar','hex'],
+    ['hex','base64','gzip','rot13'],
+    
+
+    # 5-layer common / realistic
+    ['base64','hex','xor','base32','rot13'],
+    ['binary','base64','gzip','hex','xor'],
+    ['base64','base85','hex','rot13','base32'],
+    ['url','base64','hex','base32','gzip'],
+    ['morse','binary','base64','gzip','hex'],
+    ['base58','base64','base85','xor','rot13'],
+    ['base64','gzip','bz2','hex','rot13'],
+    ['binary','hex','base64','xor','rot13'],
+    ['base91','base64','gzip','hex','rot13'],
+    ['base92','base64','hex','xor','rot13'],
+    ['base64','base32','base85','hex','rot13'],
+    ['rot8000', 'base64', 'hex', 'xor', 'rot13'],
+
+    # 6-layer realistic / harder
+    ['base64','base85','hex','xor','rot13','gzip'],
+    ['binary','base64','base32','base58','caesar','xor'],
+    ['base64','gzip','hex','base32','rot13','base85'],
+    ['url','base91','base64','gzip','xor','hex'],
+    ['base58','base64','base85','xor','rot13','base32'],
+    ['base64','hex','base85','rot13','xor','gzip'],
+    ['binary','hex','base64','gzip','rot13','bz2'],
+    ['base92','base64','base85','hex','xor','rot13'],
+    ['base64','rot13','xor','base32','gzip','hex'],
+    ['rot8000', 'base64', 'gzip', 'hex', 'xor', 'rot13'],
+
+    # 7-layer combos (complex)
+    ['base64','hex','xor','base32','rot13','gzip','bz2'],
+    ['binary','base64','gzip','hex','xor','rot13','base32'],
+    ['base64','base85','hex','xor','rot13','base32','gzip'],
+    ['url','base64','base85','hex','rot13','xor','base32'],
+    ['morse','binary','base64','gzip','hex','xor','rot13'],
+    ['base92','base85','base64','hex','xor','rot13','gzip'],
+    ['base64','base91','base85','hex','rot13','xor','base32'],
+    ['rot8000', 'base64', 'base85', 'hex', 'xor', 'rot13', 'gzip'],
+
+    # 8-layer combos (final-boss)
+    ['base64','base85','hex','xor','rot13','gzip','bz2','base32'],
+    ['binary','base64','base32','base58','caesar','xor','gzip','hex'],
+    ['base92','base64','gzip','hex','base32','rot13','xor','bz2'],
+    ['url','base91','base64','gzip','hex','xor','rot13','base32'],
+    ['base58','base64','base85','xor','rot13','base32','gzip','hex'],
+    ['rot8000', 'binary', 'base64', 'gzip', 'hex', 'xor', 'rot13', 'base32'],
+
+    # archive / container + encoding mixes
+    ['hex','gzip','tar'],
+    ['base64','gzip','tar','hex'],
+    ['base64','bz2','hex'],
+    ['base64','xz','hex'],
+    ['hex','bz2','base64'],
+    ['hex','gzip','tar','xz','base64'],
+    ['zip','base64','gzip','hex'],
+    ['tar','gzip','base64','hex','rot13'],
+    ['base92','base64','gzip','hex'],
+
+    # stego / chunk extraction mixes
+    ['jpeg_chunks','base64','gzip'],
+    ['png_chunks','base64','gzip'],
+    ['jpeg_chunks','base64','hex','rot13'],
+    ['png_chunks','base64','hex','xor'],
+    ['jpeg_chunks','base92','base64'],
+    ['png_chunks','base92','base64','gzip'],
+
+    # morse / binary heavy chains
+    ['morse','binary','hex','base64'],
+    ['morse','base64','gzip','hex'],
+    ['binary','morse','base64','rot13'],
+    ['binary','morse','hex','rot13'],
+    ['morse','binary','base92','base64'],
+    ['morse','binary','base64','base85','rot13'],
+
+    # repeated transforms, atbash, caesar variants
+    ['rot13','rot13','base64'],
+    ['caesar','rot13','base64','hex'],
+    ['atbash','base64','rot13'],
+    ['atbash','hex','base64','rot13'],
+    ['base64','atbash','rot13','hex'],
+    ['base92','rot13','base64','hex'],
+
+    # url-heavy obfuscation combos
+    ['url','hex','base64','gzip'],
+    ['url','base32','base64','rot13'],
+    ['url','base85','base64','hex','rot13'],
+    ['url','base91','base64','gzip','hex'],
+    ['url','base92','base64','hex','xor'],
+
+    # cipher-including combos (low priority, require keys/bruteforce)
+    ['base64','aes','hex','rot13'],
+    ['base64','vigenere','hex','rot13'],
+    ['hex','des','base64','rot13'],
+    ['base64','xor','vigenere','rot13'],
+    ['base92','aes','base64','hex'],
+    ['base64','vigenere','base32','rot13','gzip'],
+
+    # rare/exotic base mixes
+    ['base36','base64','rot13'],
+    ['base62','base64','hex'],
+    ['base91','base58','base64','rot13'],
+    ['base58','hex','base64','gzip'],
+    ['ascii85','base64','rot13'],
+    ['btoa','atob','base64','hex'],
+    ['base92','base58','base64','hex'],
+    ['base64','base92','base85','hex','rot13'],
+
+    # mixed permutations & filler combos
+    ['hex','base85','base64','rot13'],
+    ['base85','hex','base64','rot13'],
+    ['base32','rot13','base64','gzip'],
+    ['base64','hex','morse','rot13'],
+    ['binary','hex','rot13','base64'],
+    ['base64','hex','rot13','base32','gzip'],
+    ['base92','hex','base64','rot13','gzip'],
+    ['base64','base85','base91','hex','xor','rot13'],
+
+    # multi-base aggressive permutations
+    ['base64','base85','base91','hex','xor'],
+    ['base92','base85','base64','hex','xor','rot13'],
+    ['binary','base91','base58','base64','gzip','hex','rot13'],
+    ['morse','base91','base64','gzip','hex','xor','rot13'],
+
+    # final fallback / experimental (use with --aggressive)
+    ['base91','base58','base64','gzip','hex','rot13','bz2'],
+    ['base36','base62','base64','rot13','xor'],
+    ['base64','gzip','bz2','xz','hex','rot13','base92'],
+    ['base92','base91','base58','base64','gzip','hex','rot13','bz2'],
+]
+
+DEFAULT_COMBO_TRY_LIMIT = 4000
 
 def phase1_solvers(b: bytes, key_map: Dict[str, Optional[bytes]]) -> List[Result]:
     outs: List[Result] = []
     # Caesar / Affine
-    outs.extend(caesar_bruteforce(b, topn=6))
+    outs.extend(caesar_bruteforce(b, topn=26))
     outs.extend(affine_bruteforce(b, topn=8))
     # XOR single-byte + guessed repeating
     outs.extend(xor_single_byte_bruteforce(b, key_hint=key_map.get('raw') if key_map else None, topn=8))
@@ -2277,9 +2788,12 @@ def phase1_solvers(b: bytes, key_map: Dict[str, Optional[bytes]]) -> List[Result
 def should_expand(res: Result) -> bool:
     pr = printable_ratio(res.data)
     ent = entropy(res.data)
-    if res.method in BASE_NAMES:
+    # Normalize method prefix: text before '(' or ':'
+    method_base = res.method.split('(')[0].split(':')[0]
+    if any(method_base == name or res.method.startswith(name) for name in BASE_NAMES):
         return True
     return pr > 0.25 and ent > 3.0
+
 
 # ---------- Phase runners ----------
 @dataclass
@@ -2298,7 +2812,15 @@ def try_specific_decoder_by_name(data: bytes, method_name: str, key_map: Dict[st
         "binary": dec_binary,
         "ascii_numbers": dec_ascii_numbers,
         "morse": lambda b: [Result(morse_decrypt(b), "morse", english_score(morse_decrypt(b)))],
-        "caesar": lambda b: caesar_bruteforce(b, topn=3),  # Try top 3 Caesar shifts
+        "caesar": lambda b: caesar_bruteforce(b, topn=26),
+        "rot13": lambda b: caesar_bruteforce(b, topn=26),
+        "base32": dec_base32,
+        "base85": dec_base85,
+        "url": dec_url,
+        "html": dec_html,
+        "twinhex": dec_twinhex,
+        "rot8000": lambda b, **k: rot8000_bytes(b),
+
     }
     
     decoder_func = decoder_map.get(method_name)
@@ -2405,7 +2927,15 @@ def run_phase1(b: bytes, main_re, extra_re, key_map: Dict[str, Optional[bytes]],
                     for h in exact: print_flag((res.method,), h)
                     return res.data, (res.method,), st
                 else:
-                    for h in hits: print_partial((res.method,), h, res.data)
+                    try:
+                        partials = find_partial_matches((res.method,), res.data, main_re, extra_re, flag_format)
+                        for p in partials:
+                            chain_p, hit_obj, blob_p = p
+                            print_partial(chain_p, hit_obj, blob_p)
+                    except Exception:
+                        for h in hits:
+                            print_partial((res.method,), h, res.data)
+
 
     for res in phase1_solvers(b, key_map):
         st.ops += 1
@@ -2425,7 +2955,15 @@ def run_phase1(b: bytes, main_re, extra_re, key_map: Dict[str, Optional[bytes]],
                 for h in exact: print_flag((res.method,), h)
                 return res.data, (res.method,), st
             else:
-                for h in hits: print_partial((res.method,), h, res.data)
+                try:
+                    partials = find_partial_matches((res.method,), res.data, main_re, extra_re, flag_format)
+                    for p in partials:
+                        chain_p, hit_obj, blob_p = p
+                        print_partial(chain_p, hit_obj, blob_p)
+                except Exception:
+                    for h in hits:
+                        print_partial((res.method,), h, res.data)
+
 
     return None, None, st
 
@@ -2439,11 +2977,10 @@ def run_combo_layers(b: bytes, main_re, extra_re, key_map: Dict[str, Optional[by
             try: out.extend(dec(data))
             except Exception: pass
         # bruteforces & ciphers
-        out.extend(caesar_bruteforce(data, topn=6))
+        out.extend(caesar_bruteforce(data, topn=26))
         out.extend(affine_bruteforce(data, topn=8))
         out.extend(xor_single_byte_bruteforce(data, key_hint=key_map.get('raw') if key_map else None, topn=8))
         out.extend(ascii_shift_bruteforce(data, topn=4, span=24))
-        out.extend(xor_repeating_key_guess(data, max_len=6, topn=3))
         out.extend(xor_repeating_key_guess(data, max_len=6, topn=3))
         if key_map and key_map.get('raw') and len(key_map['raw'])>1:
             out.extend(xor_with_user_key(data, key_map['raw']))
@@ -2530,6 +3067,175 @@ def run_combo_layers(b: bytes, main_re, extra_re, key_map: Dict[str, Optional[by
 
     return None, None, st
 
+
+# ----------------- Insert: COMMON COMBOS runner -----------------
+from typing import Iterable
+
+def _method_xor_guess_wrap(data: bytes) -> List[Result]:
+    return xor_single_byte_bruteforce(data, key_hint=None, topn=6)
+
+def _method_xor_with_key_wrap(data: bytes, key_map: Dict[str, Optional[bytes]]) -> List[Result]:
+    if key_map and key_map.get('raw') and len(key_map['raw'])>0:
+        return xor_with_user_key(data, key_map['raw'])
+    return []
+
+METHOD_MAP = {
+    "base64": dec_base64,
+    "hex": dec_hex,
+    "binary": dec_binary,
+    "base32": dec_base32,
+    "base85": dec_base85,
+    "base58": dec_base58,
+    "base36": dec_base36,
+    "base62": dec_base62,
+    "base91": dec_base91,
+    "base45": dec_base45,
+    "base92": dec_base92,
+    "url": dec_url,
+    "html": dec_html,
+    "twinhex": dec_twinhex,
+    "rot13": lambda b: caesar_bruteforce(b, topn=26),
+    "caesar": lambda b: caesar_bruteforce(b, topn=26),
+    "reverse": do_reverse,
+    "atbash": atbash,
+    "rot47": rot47,
+    "gzip": dec_gzip,
+    "bz2": dec_bz2,
+    "lzma": dec_lzma,
+    "morse": lambda b: [Result(morse_decrypt(b), "morse", english_score(morse_decrypt(b)))],
+    "rot8000": lambda b: [Result(rot8000_bytes(b), "rot8000")]
+
+    # add more mappings if you use other tokens in hardcoded_combos
+}
+
+def apply_combo_sequence(data: bytes, combo: Iterable[str], key_map: Dict[str, Optional[bytes]], debug: bool = False) -> Tuple[Optional[bytes], List[str]]:
+    cur = data
+    labels: List[str] = []
+    for token in combo:
+        token_l = token.lower()
+        if debug:
+            eprint(cCYN(f"[combo] applying '{token_l}'"))
+        if token_l == "xor":
+            # prefer user-key if present, otherwise bruteforce
+            if key_map and key_map.get('raw') and len(key_map['raw']) > 0:
+                results = _method_xor_with_key_wrap(cur, key_map)
+            else:
+                results = _method_xor_guess_wrap(cur)
+        elif token_l == "xor-key":
+            results = _method_xor_with_key_wrap(cur, key_map)
+        else:
+            fn = METHOD_MAP.get(token_l)
+            if fn is None:
+                if debug:
+                    eprint(cYEL(f"[combo] unknown token '{token_l}'; aborting combo"))
+                return None, labels
+            try:
+                results = fn(cur)
+            except Exception:
+                results = []
+        if not results:
+            if debug:
+                eprint(cYEL(f"[combo] no results for '{token_l}'"))
+            return None, labels
+        results_sorted = sorted(results, key=lambda r: getattr(r, "score", 0.0), reverse=True)
+        chosen = results_sorted[0]
+        cur = chosen.data
+        labels.append(chosen.method or token_l)
+    return cur, labels
+
+def try_common_combos(
+    b: bytes,
+    main_re,
+    extra_re,
+    key_map: Dict[str, Optional[bytes]],
+    debug_on: bool,
+    flag_format: str,
+    try_limit: int = 1000
+) -> Tuple[Optional[bytes], Optional[Tuple[str, ...]], PhaseStats]:
+
+    st = PhaseStats()
+    tried = 0
+    shown_yellow = set()
+
+    # ---------- 1. Hardcoded combos ----------
+    for combo in hardcoded_combos:
+        if tried >= try_limit:
+            break
+        tried += 1
+        if debug_on:
+            eprint(cCYN(f"[COMMON_COMBO] trying: {combo}"))
+        final, labels = apply_combo_sequence(b, combo, key_map, debug=debug_on)
+        st.ops += 1
+        if final is None:
+            continue
+        op_name = " -> ".join(labels) if labels else "combo"
+        try:
+            save_report_entry(op_name, final)
+        except Exception:
+            pass
+        hits = find_flags(final, main_re, extra_re, flag_format)
+        if hits:
+            st.yellow += sum(1 for h in hits if h.case != "exact")
+            exact = [h for h in hits if h.case == "exact"]
+            if exact:
+                st.exact += 1
+                for h in exact:
+                    print_flag(tuple(labels), h)
+                return final, tuple(labels), st
+            else:
+                key = (op_name, final[:64])
+                if key not in shown_yellow:
+                    shown_yellow.add(key)
+                    for h in hits:
+                        print_partial(tuple(labels), h, final)
+
+    # ---------- 2. Generated permutations ----------
+    base_algos = ["base64", "hex", "base32", "base58", "base85", "rot13"]
+    # Add XOR/Vigenere only if user provided key
+    if key_map and key_map.get("raw"):
+        base_algos.append("xor")
+    if key_map and (key_map.get("vigenere") or key_map.get("vigenere_from_digits")):
+        base_algos.append("vigenere")
+
+    from itertools import permutations
+
+    for L in (3, 4, 5):
+        for combo in permutations(base_algos, L):
+            if tried >= try_limit:
+                break
+            tried += 1
+            if debug_on:
+                eprint(cCYN(f"[COMMON_COMBO-PERM] trying: {combo}"))
+
+            final, labels = apply_combo_sequence(b, combo, key_map, debug=debug_on)
+            st.ops += 1
+            if final is None:
+                continue
+            op_name = " -> ".join(labels) if labels else "combo"
+            try:
+                save_report_entry(op_name, final)
+            except Exception:
+                pass
+            hits = find_flags(final, main_re, extra_re, flag_format)
+            if hits:
+                st.yellow += sum(1 for h in hits if h.case != "exact")
+                exact = [h for h in hits if h.case == "exact"]
+                if exact:
+                    st.exact += 1
+                    for h in exact:
+                        print_flag(tuple(labels), h)
+                    return final, tuple(labels), st
+                else:
+                    key = (op_name, final[:64])
+                    if key not in shown_yellow:
+                        shown_yellow.add(key)
+                        for h in hits:
+                            print_partial(tuple(labels), h, final)
+
+    return None, None, st
+# ----------------- END Insert -----------------
+
+
 # ---------- Interactive ----------
 def interactive_flow(flag_format_cli: Optional[str], key_cli: Optional[bytes]) -> Tuple[str, bytes, Dict[str, Optional[bytes]]]:
     flag_format = flag_format_cli or input("Enter flag format (e.g., picoctf): ").strip()
@@ -2546,24 +3252,245 @@ def interactive_flow(flag_format_cli: Optional[str], key_cli: Optional[bytes]) -
         key_map = normalize_key_map(key_bytes) if key_bytes else {'raw': None, 'text': None, 'digits': None, 'vigenere': None, 'vigenere_from_digits': None}
     return flag_format, ctext, key_map
 
-# ---------- Small phase report (plain) ----------
-def phase_report_plain(name: str, st: PhaseStats):
-    print(f"[{name}] ops={st.ops} yellow={st.yellow} exact={st.exact}")
+
+# ---------- Nicely formatted banner ----------
+def cORNG(s: str) -> str:
+    """Orange color fallback (256-color)."""
+    try:
+        # try using colorama-safe codes if available
+        return f"\033[38;5;208m{s}\033[0m"
+    except Exception:
+        return s
+
+# ---------- Nicely formatted banner ----------
+def print_banner(width: int = 72):
+    """
+    Banner exactly as requested (3 lines inside a box):
+      CipherXplOiT - Advanced Cipher Solver for CTFs
+      Developed by: Shoaib Bin Rashid [ R3D_XplOiT ]
+      https://github.com/Shoaib-Bin-Rashid/CipherXploit
+    Centered and nicely colored.
+    """
+    title = "CipherXplOiT - Advanced Cipher Solver for CTFs"
+    author = "Developed by: Shoaib Bin Rashid [ R3D_XplOiT ]"
+    github = "https://github.com/Shoaib-Bin-Rashid/CipherXploit"
+
+    inner_w = max(width, len(title) + 4, len(author) + 4, len(github) + 4)
+    border = "═" * inner_w
+    print()
+    print(cCYN("╔" + border + "╗"))
+    print(cCYN("║ ") + pad_color(cGRN(title), inner_w - 2, 'center') + cCYN(" ║"))
+    print(cCYN("║ ") + pad_color(cYEL(author), inner_w - 2, 'center') + cCYN(" ║"))
+    print(cCYN("║ ") + pad_color(cBLU(github), inner_w - 2, 'center') + cCYN(" ║"))
+    print(cCYN("╚" + border + "╝"))
+    print()
+
+# ---------- Phase section printer ----------
+def print_phase_section(
+    name: str,
+    st: 'PhaseStats',
+    note: str = None,
+    found_flag: Optional[str] = None,
+    operation: Optional[str] = None,
+    partials: Optional[List[Tuple[Sequence[str], 'Hit', Optional[bytes]]]] = None
+):
+    """
+    Prints a clean, professional phase section:
+      - Partial matches (using your print_partial)
+      - Optional Flag Found block (using your print_flag)
+      - Phase statistics (Ops/Yellow/Exact)
+    """
+    # Phase title separator (dynamic width)
+    title = f" {name} "
+    sep_len = max(40, len(title) + 20)
+    sep = "─" * sep_len
+    print()
+    print(cCYN(sep))
+    print(cWHT(title.center(sep_len)))
+    print(cCYN(sep))
+
+    # ---- Partial matches (if any) ----
+    if partials:
+        for p in partials:
+            try:
+                if len(p) == 3:
+                    chain, hit, blob = p
+                    # hit should be Hit-like
+                    if hasattr(hit, "match") and hasattr(hit, "span"):
+                        print_partial(chain, hit, blob)
+                    else:
+                        # fallback formatting
+                        print(cWHT("---------------------------------------------"))
+                        print(cYEL("Partial match : ") + cBLU(f"[{' -> '.join(chain)}] ") + cWHT(str(hit)))
+                        if blob:
+                            try:
+                                print(cBLU(blob.decode('utf-8', errors='ignore')))
+                            except Exception:
+                                print(cBLU(str(blob)))
+                        print(cWHT("---------------------------------------------"))
+                else:
+                    print(cWHT("---------------------------------------------"))
+                    print(cYEL("Partial match : ") + cWHT(str(p)))
+                    print(cWHT("---------------------------------------------"))
+            except Exception:
+                pass
+        print()
+
+    # ---- Flag Found block (if any) ----
+    if found_flag:
+        try:
+            chain_repr = (
+                operation.split(" -> ") if isinstance(operation, str)
+                else (operation if isinstance(operation, (list, tuple)) else [str(operation or "unknown")])
+            )
+
+            class _H:
+                def __init__(self, match):
+                    self.match = match
+                    self.span = (0, len(match))
+                    self.case = "exact"
+
+            dummy_hit = _H(found_flag)
+            print(cWHT("=" * 35))
+            print_flag(chain_repr, dummy_hit)
+            print(cWHT("=" * 35))
+        except Exception:
+            print(cWHT("=" * 35))
+            print(cGRN("Flag Found : "), end="")
+            print(cORNG(found_flag))
+            if operation:
+                print(("Operation : ") + cWHT(f"[{operation}]"))
+            print(cWHT("=" * 35))
+        print()
+
+    # ---- Phase statistics ----
+    print(f"{cWHT('Ops:')} {st.ops:<10}  {cYEL('Yellow:')} {st.yellow:<6}  {cGRN('Exact:')} {st.exact:<6}")
+    if note:
+        print("  " + cMAG(note))
+    print()
+
+
+def print_most_matched(report_might=None):
+    """
+    Prints top 3 most matched candidates with operations and matched words.
+    Always shows top 1; shows 2–3 only if multiple strong matches exist.
+    Candidate shown in bold orange.
+    """
+    if report_might is None:
+        try:
+            report_might = _report_might
+        except NameError:
+            report_might = []
+    if not report_might:
+        return
+
+    # --- Sort & dedupe ---
+    seen = {}
+    for op, txt, matches in report_might:
+        key = strip_ansi(str(txt)).strip()
+        if not key:
+            continue
+        score = (len(matches) if matches else 0, len(key))
+        prev = seen.get(key)
+        if prev is None or score > prev[0]:
+            seen[key] = (score, op, txt, matches)
+    items = sorted(seen.values(), key=lambda t: (t[0][0], t[0][1]), reverse=True)
+
+    if not items:
+        return
+
+    # --- Header ---
+    print()
+    print(cMAG("═══════════════════════════════════════════════════════════════════════════════"))
+    print(cCYN(">>> Top Matched Candidates"))
+    print(cMAG("═══════════════════════════════════════════════════════════════════════════════"))
+
+    # --- Always show top 1 ---
+    shown = 0
+    strong_matches = sum(1 for _, _, _, m in items if len(m) > 1)
+
+    for idx, (_, op, txt, matches) in enumerate(items, 1):
+        op_display = op if isinstance(op, str) else " -> ".join(op)
+        txt_str = strip_ansi(str(txt))
+        one_line = " ".join(txt_str.splitlines())
+        short = one_line if len(one_line) <= 160 else one_line[:157] + "..."
+        # Highlight flag-like token inside candidate
+        flag_rx = re.compile(r'\b[A-Za-z0-9_\-]*\{[^{}]+\}')
+        m = flag_rx.search(short)
+        if m:
+            pre, token, post = short[:m.start()], m.group(0), short[m.end():]
+            short = f"{pre}{token}{post}"
+        else:
+            short = cYEL(short)
+
+        match_str = ", ".join(matches)
+        print(f"{cBLU('[')}{op_display}{cBLU(']')} {cGRN(short)}  {cORNG(f'==> [{match_str}]')}")
+        shown += 1
+
+        # stop conditions
+        if shown == 1 and strong_matches <= 1:
+            break  # only show top 1 if no other strong ones
+        if shown >= 3:
+            break
+
+    print()
+
+
+
+# ---------- URL matches (Top 3) ----------
+def print_url_matches(report_all=None):
+    """
+    Prints top 3 unique possible URL matches with their operations.
+    URL shown in bold orange.
+    """
+    if report_all is None:
+        try:
+            report_all = _report_all
+        except NameError:
+            report_all = []
+
+    urls_map = {}
+    url_pattern = re.compile(r'(?i)\b(?:https?://|http://|www\.|http)\S+')
+    for entry in report_all:
+        op = entry[0] if isinstance(entry, (list, tuple)) and len(entry) >= 2 else "?"
+        text = entry[1] if isinstance(entry, (list, tuple)) and len(entry) >= 2 else entry
+        s = strip_ansi(str(text))
+        for u in url_pattern.findall(s):
+            urls_map.setdefault(u, set()).add(str(op))
+
+    if not urls_map:
+        return
+
+    sorted_urls = sorted(urls_map.items(), key=lambda t: (len(t[1]), len(t[0])), reverse=True)[:3]
+
+    print()
+    print(cMAG("═══════════════════════════════════════════════════════════════════════════════"))
+    print(cCYN(">>> Top Possible URL Matches"))
+    print(cMAG("═══════════════════════════════════════════════════════════════════════════════"))
+
+    for idx, (u, ops) in enumerate(sorted_urls, 1):
+        ops_display = ", ".join(sorted(ops))
+        print(f"{cBLU(f'[')} {(ops_display)} {cBLU(']')} {cCYN(u)}")
+    print()
+
 
 # ---------- Main ----------
 def main():
     ap = argparse.ArgumentParser(
-        description="cipherxploit: minimal, modular cipher solver for CTFs",
+        description="CipherXplOiT — modular cipher solver for CTFs",
         add_help=False
     )
     ap.add_argument("flag_format", nargs="?", help="Flag format (e.g., picoctf) -> builds regex TOKEN\\{.*?\\}")
     ap.add_argument("-c","--ciphertext", help="Ciphertext (raw string or path to file)")
     ap.add_argument("-k","--key", help="Key/passphrase (raw string or path to file)")
     ap.add_argument("-r","--extra-regex", help="Additional regex to highlight (yellow)")
-    ap.add_argument("-d","--debug", action="store_true", help="Small debug: show operations being checked")
-    ap.add_argument("-b","--batch", action="store_true", help="Batch mode: skip interactive prompts and run only single-layer analysis")
+    ap.add_argument("-d","--debug", action="store_true", help="Show operations being checked")
+    ap.add_argument("-b","--batch", action="store_true", help="Batch mode: only run single-layer analysis")
     ap.add_argument("-h","--help", action="help", help="Show this help and exit")
     args = ap.parse_args()
+
+    # Banner
+    print_banner()
 
     global _in_phase1
     _report_all.clear(); _report_might.clear(); _layer1_all.clear(); _layer1_might.clear()
@@ -2575,7 +3502,9 @@ def main():
         pass
 
     key_cli = read_value_or_file(args.key) if args.key else None
-    key_map = normalize_key_map(key_cli) if key_cli else {'raw': None, 'text': None, 'digits': None, 'vigenere': None, 'vigenere_from_digits': None}
+    key_map = normalize_key_map(key_cli) if key_cli else {
+        'raw': None, 'text': None, 'digits': None, 'vigenere': None, 'vigenere_from_digits': None
+    }
 
     if args.ciphertext is None:
         flag_format, ctext, key_map = interactive_flow(args.flag_format, key_cli)
@@ -2593,46 +3522,112 @@ def main():
     debug_on = args.debug
     batch_mode = args.batch
 
-    print(cCYN("=== Phase 1: single-layer ==="))
+    # ----- setup CURRENT_FLAG_TOKEN (used by print_partial) -----
+    try:
+        CURRENT_FLAG_TOKEN = flag_format.split("{", 1)[0].strip()
+        if not CURRENT_FLAG_TOKEN:
+            CURRENT_FLAG_TOKEN = flag_format.strip()
+    except Exception:
+        CURRENT_FLAG_TOKEN = flag_format
+    _seen_partials.clear()
+
+
+    # ---------- Phase 1 ----------
+    # Print header BEFORE running, so partials/flags printed inside the phase appear under this header
+    title = ">>> Phase 1: Single-layer           "
+    sep = "═══════════════════════════════════════════════════════════════════════════════"
+    print()
+    print(cMAG(sep))
+    print(cCYN(title))
+    print(cMAG(sep))
+
     win, chain, st1 = run_phase1(ctext, main_re, extra_re, key_map, debug_on, flag_format)
-    phase_report_plain("Phase 1", st1)
+
+    # Stats line (after the phase printed its partials/flags)
+    print(f"Ops: {str(st1.ops):<11} {cYEL('Yellow:')} {str(st1.yellow):<7} {cGRN('Exact:')} {str(st1.exact):<7}")
+
     if win is not None:
+        # Phase 1 already printed flag via print_flag; just wrap up reports
         write_report_file()
         sys.exit(0)
 
-    # Skip multi-layer phases in batch mode
     if batch_mode:
-        print(cYEL("Batch mode: Skipping multi-layer analysis. No exact-case flag found in Phase 1."))
+        print(cYEL("Batch mode: Skipping multi-layer analysis."))
         write_all_reports()
         print(cBLU(f"Reports written to {REPORT_PATH} and {LAYER1_REPORT_PATH}"))
         sys.exit(1)
 
-    _in_phase1 = False  # Mark end of Phase 1
-    print(cCYN("=== Phase 2: dual-layer combinations ==="))
-    win, chain, st2 = run_combo_layers(ctext, main_re, extra_re, key_map, max_depth=2, debug_on=debug_on, phase_name="Phase 2", flag_format=flag_format)
-    phase_report_plain("Phase 2", st2)
+    # ---------- Phase 2 ----------
+    _in_phase1 = False
+    title = ">>> Phase 2: Dual-layer           "
+    sep = "═══════════════════════════════════════════════════════════════════════════════" 
+    print()
+    print(cMAG(sep))
+    print(cCYN(title))
+    print(cMAG(sep))
+
+    win, chain, st2 = run_combo_layers(
+        ctext, main_re, extra_re, key_map,
+        max_depth=2, debug_on=debug_on, phase_name="Phase 2", flag_format=flag_format
+    )
+
+    print(f"Ops: {str(st2.ops):<11} {cYEL('Yellow:')} {str(st2.yellow):<7} {cGRN('Exact:')} {str(st2.exact):<7}")
+
     if win is not None:
+        # Phase 2 already printed flag via print_flag
         write_all_reports()
         sys.exit(0)
 
-    allow_triple = input("Try triple-layer combos (can be slow)? (y/N): ").strip().lower().startswith('y')
+    # ---------- Phase 3 (curated common combos) ----------
+    title = ">>> Phase 3: Common combos           "
+    sep = "═══════════════════════════════════════════════════════════════════════════════" 
+    print()
+    print(cMAG(sep))
+    print(cCYN(title))
+    print(cMAG(sep))
+
+    win_combo, combo_chain, st_combo = try_common_combos(
+        ctext, main_re, extra_re, key_map, debug_on, flag_format, try_limit=10000
+    )
+
+    print(f"Ops: {str(st_combo.ops):<11} {cYEL('Yellow:')} {str(st_combo.yellow):<7} {cGRN('Exact:')} {str(st_combo.exact):<7}")
+
+    if win_combo is not None:
+        write_all_reports()
+        sys.exit(0)
+
+    # Extras after all 3 standard phases
+    print_most_matched()
+    print_url_matches()
+
+    # ---------- Phase 4 (prompt) ----------
+    allow_triple = input(cCYN("Try full triple-layer combos (can be slow)? (y/N): ")).strip().lower().startswith('y')
     if allow_triple:
-        print(cCYN("=== Phase 3: triple-layer combinations ==="))
-        win, chain, st3 = run_combo_layers(ctext, main_re, extra_re, key_map, max_depth=3, debug_on=debug_on, phase_name="Phase 3", flag_format=flag_format)
-        phase_report_plain("Phase 3", st3)
+        win, chain, st3 = run_combo_layers(ctext, main_re, extra_re, key_map, max_depth=3, debug_on=debug_on, phase_name="Phase 4", flag_format=flag_format)
+        print_phase_section("Phase 4: Triple-layer", st3)
         if win is not None:
+            flag_txt = win.decode('utf-8', errors='ignore') if isinstance(win, (bytes, bytearray)) else str(win)
+            m = re.search(r'\b[A-Za-z0-9_\-]*\{[^{}]+\}', flag_txt)
+            found_flag = m.group(0) if m else flag_txt
+            print_phase_section("Phase 4: Triple-layer (result)", st3, found_flag=found_flag, operation=" -> ".join(chain))
             write_all_reports()
             sys.exit(0)
-        allow_quad = input("Still nothing. Try quad-layer combos? (y/N): ").strip().lower().startswith('y')
+
+        # ✅ Only ask for quad-layer if triple was attempted
+        allow_quad = input(cCYN("Still nothing. Try full quad-layer combos? (y/N): ")).strip().lower().startswith('y')
         if allow_quad:
-            print(cCYN("=== Phase 4: quad-layer combinations ==="))
-            win, chain, st4 = run_combo_layers(ctext, main_re, extra_re, key_map, max_depth=4, debug_on=debug_on, phase_name="Phase 4", flag_format=flag_format)
-            phase_report_plain("Phase 4", st4)
+            win, chain, st4 = run_combo_layers(ctext, main_re, extra_re, key_map, max_depth=4, debug_on=debug_on, phase_name="Phase 5", flag_format=flag_format)
+            print_phase_section("Phase 5: Quad-layer", st4)
             if win is not None:
+                flag_txt = win.decode('utf-8', errors='ignore') if isinstance(win, (bytes, bytearray)) else str(win)
+                m = re.search(r'\b[A-Za-z0-9_\-]*\{[^{}]+\}', flag_txt)
+                found_flag = m.group(0) if m else flag_txt
+                print_phase_section("Phase 5: Quad-layer (result)", st4, found_flag=found_flag, operation=" -> ".join(chain))
                 write_all_reports()
                 sys.exit(0)
 
-    print(cYEL("No exact-case flag found. Review partial matches, adjust (-k/-r), or enable deeper layers."))
+
+    print(cYEL("\nNo exact-case flag found. Review partial matches and reports, or enable deeper layers."))
     write_all_reports()
     print(cBLU(f"Reports written to {REPORT_PATH} and {LAYER1_REPORT_PATH}"))
     sys.exit(1)
