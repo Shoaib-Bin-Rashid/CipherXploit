@@ -130,3 +130,5 @@ report.txt
 *.bak
 /tmp/
 .temp/
+full_report.txt
+layer1_report.txt

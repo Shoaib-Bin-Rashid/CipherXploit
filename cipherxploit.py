@@ -2573,7 +2573,7 @@ hardcoded_combos = [
     ['base36','base64','rot13'],
     ['rot8000','base64','hex'],
     ['rot8000','base58','hex'],
-    ['rot8000', 'base64', 'hex'],
+    ['rot8000','base64','hex'],
     ['hex','base64','rot8000'],
 
     # common mixes 4 layers
@@ -2593,15 +2593,13 @@ hardcoded_combos = [
     ['morse','binary','hex','base64'],
     ['hex','base32','base64','gzip'],
     ['base36','base64','xor','rot13'],
-    ['base64','hex','base32','rot13',],
+    ['base64','hex','base32','rot13'],
     ['vigenere','base32','hex','base64'],
-    ['rot8000', 'base64', 'gzip', 'hex'],
     ['rot8000','base64','gzip','hex'],
     ['rot8000','base85','base64','hex'],
     ['rot8000','base64','caesar','hex'],
     ['rot8000','base58','caesar','hex'],
     ['hex','base64','gzip','rot13'],
-    
 
     # 5-layer common / realistic
     ['base64','hex','xor','base32','rot13'],
@@ -2615,7 +2613,7 @@ hardcoded_combos = [
     ['base91','base64','gzip','hex','rot13'],
     ['base92','base64','hex','xor','rot13'],
     ['base64','base32','base85','hex','rot13'],
-    ['rot8000', 'base64', 'hex', 'xor', 'rot13'],
+    ['rot8000','base64','hex','xor','rot13'],
 
     # 6-layer realistic / harder
     ['base64','base85','hex','xor','rot13','gzip'],
@@ -2627,7 +2625,7 @@ hardcoded_combos = [
     ['binary','hex','base64','gzip','rot13','bz2'],
     ['base92','base64','base85','hex','xor','rot13'],
     ['base64','rot13','xor','base32','gzip','hex'],
-    ['rot8000', 'base64', 'gzip', 'hex', 'xor', 'rot13'],
+    ['rot8000','base64','gzip','hex','xor','rot13'],
 
     # 7-layer combos (complex)
     ['base64','hex','xor','base32','rot13','gzip','bz2'],
@@ -2637,7 +2635,7 @@ hardcoded_combos = [
     ['morse','binary','base64','gzip','hex','xor','rot13'],
     ['base92','base85','base64','hex','xor','rot13','gzip'],
     ['base64','base91','base85','hex','rot13','xor','base32'],
-    ['rot8000', 'base64', 'base85', 'hex', 'xor', 'rot13', 'gzip'],
+    ['rot8000','base64','base85','hex','xor','rot13','gzip'],
 
     # 8-layer combos (final-boss)
     ['base64','base85','hex','xor','rot13','gzip','bz2','base32'],
@@ -2645,9 +2643,9 @@ hardcoded_combos = [
     ['base92','base64','gzip','hex','base32','rot13','xor','bz2'],
     ['url','base91','base64','gzip','hex','xor','rot13','base32'],
     ['base58','base64','base85','xor','rot13','base32','gzip','hex'],
-    ['rot8000', 'binary', 'base64', 'gzip', 'hex', 'xor', 'rot13', 'base32'],
+    ['rot8000','binary','base64','gzip','hex','xor','rot13','base32'],
 
-    # archive / container + encoding mixes
+    # archive/container + encoding mixes
     ['hex','gzip','tar'],
     ['base64','gzip','tar','hex'],
     ['base64','bz2','hex'],
@@ -2658,7 +2656,7 @@ hardcoded_combos = [
     ['tar','gzip','base64','hex','rot13'],
     ['base92','base64','gzip','hex'],
 
-    # stego / chunk extraction mixes
+    # stego/chunk extraction mixes
     ['jpeg_chunks','base64','gzip'],
     ['png_chunks','base64','gzip'],
     ['jpeg_chunks','base64','hex','rot13'],
@@ -2666,7 +2664,7 @@ hardcoded_combos = [
     ['jpeg_chunks','base92','base64'],
     ['png_chunks','base92','base64','gzip'],
 
-    # morse / binary heavy chains
+    # morse/binary heavy chains
     ['morse','binary','hex','base64'],
     ['morse','base64','gzip','hex'],
     ['binary','morse','base64','rot13'],
@@ -2723,11 +2721,26 @@ hardcoded_combos = [
     ['binary','base91','base58','base64','gzip','hex','rot13'],
     ['morse','base91','base64','gzip','hex','xor','rot13'],
 
-    # final fallback / experimental (use with --aggressive)
+    # final fallback/experimental (use with --aggressive)
     ['base91','base58','base64','gzip','hex','rot13','bz2'],
     ['base36','base62','base64','rot13','xor'],
     ['base64','gzip','bz2','xz','hex','rot13','base92'],
     ['base92','base91','base58','base64','gzip','hex','rot13','bz2'],
+
+    # >>> Newly added combos <<<
+    ['base64','hex','rot47'],
+    ['base64','rot47','base64'],
+    ['hex','xor','rot47'],
+    ['base92','base64','rot47'],
+    ['base64','hex','base85','rot47','xor','gzip'],
+    ['base64','hex','decimal'],
+    ['base64','hex','octal'],
+    ['reverse','base64','hex'],
+    ['base64','hex','reverse'],
+    ['reverse','hex','base64'],
+    ['hex','base64','reverse'],
+    ['zip','gzip','bzip2','xz','base64'],
+    ['base64','zip','gzip','bzip2','xz']
 ]
 
 DEFAULT_COMBO_TRY_LIMIT = 4000
