@@ -1,0 +1,3 @@
+# Optional: enables richer cross-platform coloured output.
+# CipherXploit runs without it (it falls back to raw ANSI codes).
+colorama>=0.4.6
